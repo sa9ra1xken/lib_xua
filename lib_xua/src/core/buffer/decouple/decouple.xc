@@ -131,106 +131,6 @@ unsigned g_input_stream_active = 0;
 unsigned g_any_stream_active_old = 0;
 unsigned g_any_stream_active_current = 0;
 
-/*
-* DEBUG:
-* Check USB OUT payload itself for abnormal zero run
-*/
-#ifndef XUA_USE_DEBUG_TP35_TP36
-#define XUA_USE_DEBUG_TP35_TP36 0
-#endif
-
-#if XUA_USE_DEBUG_TP35_TP36
-on tile[XUA_XUD_TILE_NUM]: out port p_tp35 = PORT_TP35;
-on tile[XUA_XUD_TILE_NUM]: out port p_tp36 = PORT_TP36;
-unsigned tp35 = 0;
-#endif
-
-/* ============================================================
- * XSSDAC USB OUT DEBUG
- * ============================================================ */
-
-#define DEBUG_JUMP_THRESHOLD  500000000
-
-static int      dbgJumpCaptured   = 0;
-static int      dbgJumpPrevLeft   = 0;
-static int      dbgJumpPrevRight  = 0;
-static int      dbgJumpLeft       = 0;
-static int      dbgJumpRight      = 0;
-static unsigned dbgJumpFrameIndex = 0;
-
-static void DebugCheckUsbOutAudioData(int released_buffer,
-                                      int datalength)
-{
-    static int prevLeft  = 0;
-    static int prevRight = 0;
-    static int havePrev  = 0;
-
-    const int frameBytes = 4;
-
-    if ((g_curSubSlot_Out != 2) ||
-        (g_numUsbChan_Out != 2))
-    {
-        return;
-    }
-
-    int frames = datalength / frameBytes;
-    int p = released_buffer + 4;
-
-    for (int n = 0; n < frames; n++)
-    {
-        int left;
-        int right;
-
-        read_short_via_xc_ptr(left, p);
-        left <<= 16;
-
-        read_short_via_xc_ptr(right, p + 2);
-        right <<= 16;
-
-        if (havePrev)
-        {
-            long long dLeft =
-                (long long)left - (long long)prevLeft;
-
-            long long dRight =
-                (long long)right - (long long)prevRight;
-
-            if ((dLeft  >  DEBUG_JUMP_THRESHOLD) ||
-                (dLeft  < -DEBUG_JUMP_THRESHOLD) ||
-                (dRight >  DEBUG_JUMP_THRESHOLD) ||
-                (dRight < -DEBUG_JUMP_THRESHOLD))
-            {
-                if (!dbgJumpCaptured)
-                {
-                    dbgJumpCaptured   = 1;
-
-                    dbgJumpPrevLeft   = prevLeft;
-                    dbgJumpPrevRight  = prevRight;
-
-                    dbgJumpLeft       = left;
-                    dbgJumpRight      = right;
-
-                    dbgJumpFrameIndex = n;
-#if XUA_USE_DEBUG_TP35_TP36
-                    p_tp35 <: 1;
-#endif                    
-                }
-            }
-        }
-
-        prevLeft  = left;
-        prevRight = right;
-        havePrev  = 1;
-
-        p += frameBytes;
-    }
-}
-
-/*
-* end of DEBUG:
-* Check USB OUT payload itself for abnormal zero run
-*/
-
 static inline void _send_sample_4(chanend c_mix_out, int ch)
 {
     int sample;
@@ -1037,11 +937,6 @@ void XUA_Buffer_Decouple(chanend c_mix_out
                 /* Change in OUT channel count - note we expect this on every stream start event */
                 DISABLE_INTERRUPTS();
 
-#if XUA_USE_DEBUG_TP35_TP36
-                p_tp35 <: 0;       // ★ 異常検出ラッチをリセット
-                p_tp36 <: 0;       // ★ 異常検出ラッチをリセット
-#endif
-
                 SET_SHARED_GLOBAL(g_streamChange_flag, XUA_AUDCTL_NO_COMMAND);
                 GET_SHARED_GLOBAL(g_numUsbChan_Out, g_formatChange_NumChans);
                 GET_SHARED_GLOBAL(g_curSubSlot_Out, g_formatChange_SubSlot);
@@ -1128,9 +1023,6 @@ void XUA_Buffer_Decouple(chanend c_mix_out
             /* Ignore bad small packets */
             if((datalength >= (g_numUsbChan_Out * g_curSubSlot_Out)) && (released_buffer == aud_from_host_wrptr))
             {
-                /* Debug purpose only */
-                DebugCheckUsbOutAudioData(released_buffer, datalength);
-
                 /* Move the write pointer of the fifo on - round up to nearest word */
                 aud_from_host_wrptr = aud_from_host_wrptr + ((datalength+3)&~0x3) + 4;
 

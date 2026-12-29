@@ -1,19 +1,7 @@
-// Copyright 2012-2025 XMOS LIMITED.
+// Copyright 2012-2026 XMOS LIMITED.
 // This Software is subject to the terms of the XMOS Public Licence: Version 1.
 
 #include "xua.h"                          /* Device specific defines */
-
-#if defined(XSSDAC) && \
-    !defined(XSSDAC_SD_ONLY) && \
-    !defined(XSSDAC_USB_AUDIO_TEST) && \
-    !defined(XSSDAC_SD_BULK_TEST) && \
-    !defined(XSSDAC_USB_CONTROL_TEST) && \
-    !defined(XSSDAC_BOOT_SELECT)
-
-#include "xssdac_audio_io.h"
-
-#endif
-
 #ifndef EXCLUDE_USB_AUDIO_MAIN
 
 /**
@@ -49,9 +37,9 @@
 #include "xua_pdm_mic.h"
 #endif
 
+
 #if (XUA_DFU_EN == 1)
-[[distributable]]
-void DFUHandler(server interface i_dfu i, chanend ?c_user_cmd);
+#include "dfu_usb_server.h"
 #endif
 
 /* Audio I/O - Port declarations */
@@ -117,21 +105,13 @@ on tile[XUA_AUDIO_IO_TILE_NUM] : buffered in port:32 p_i2s_adc[I2S_WIRES_ADC] =
     #define p_i2s_adc null
 #endif
 
-#ifndef XSSDAC
 
 #if CODEC_MASTER
-on tile[XUA_AUDIO_IO_TILE_NUM] : buffered in port:32 p_lrclk = PORT_I2S_LRCLK;
-on tile[XUA_AUDIO_IO_TILE_NUM] : buffered in port:32 p_bclk  = PORT_I2S_BCLK;
+on tile[XUA_AUDIO_IO_TILE_NUM] : buffered in port:32 p_lrclk        = PORT_I2S_LRCLK;
+on tile[XUA_AUDIO_IO_TILE_NUM] : buffered in port:32 p_bclk         = PORT_I2S_BCLK;
 #else
-on tile[XUA_AUDIO_IO_TILE_NUM] : buffered out port:32 p_lrclk = PORT_I2S_LRCLK;
-on tile[XUA_AUDIO_IO_TILE_NUM] : buffered out port:32 p_bclk  = PORT_I2S_BCLK;
-#endif
-
-#else
-
-#define p_lrclk null
-#define p_bclk  null
-
+on tile[XUA_AUDIO_IO_TILE_NUM] : buffered out port:32 p_lrclk       = PORT_I2S_LRCLK;
+on tile[XUA_AUDIO_IO_TILE_NUM] : buffered out port:32 p_bclk        = PORT_I2S_BCLK;
 #endif
 
 #if (MCLK_REQUIRED)
@@ -141,8 +121,10 @@ on tile[XUA_AUDIO_IO_TILE_NUM] :  in port p_mclk_in                 = PORT_MCLK_
 #define p_mclk_in null
 #endif
 
-#if (SECOND_MCLK_REQUIRED) && (FB_USE_REF_CLOCK == 0)
-on tile[XUA_XUD_TILE_NUM] : in port p_mclk_in_usb = PORT_MCLK_IN_USB;
+#if (SECOND_MCLK_REQUIRED)
+/* If audio I/O and USB running on different tiles we need a separate port for
+ * the master clock input (to use for USB async feedback calculation) */
+on tile[XUA_XUD_TILE_NUM] : in port p_mclk_in_usb                   = PORT_MCLK_IN_USB;
 #endif
 
 #if XUA_USB_EN
@@ -200,17 +182,14 @@ on tile[XUA_XUD_TILE_NUM] : clock    clk_spd_rx                     = CLKBLK_SPD
 
 on tile[XUA_AUDIO_IO_TILE_NUM] : clock clk_audio_mclk               = CLKBLK_MCLK;       /* Master clock */
 
-#if (XUA_AUDIO_IO_TILE_NUM != XUA_XUD_TILE_NUM) && XUA_USB_EN && (FB_USE_REF_CLOCK == 0)
-on tile[XUA_XUD_TILE_NUM] : clock clk_audio_mclk_usb = CLKBLK_MCLK;
+#if (XUA_AUDIO_IO_TILE_NUM != XUA_XUD_TILE_NUM) && XUA_USB_EN
+/* Separate clock/port for USB feedback calculation */
+on tile[XUA_XUD_TILE_NUM] : clock clk_audio_mclk_usb                = CLKBLK_MCLK;       /* Master clock */
 #endif
 
 on tile[XUA_AUDIO_IO_TILE_NUM] : clock clk_audio_bclk               = CLKBLK_I2S_BIT;    /* Bit clock */
 
 #if XUA_USB_EN
-
-#define ENDPOINT_NUMBER_OUT_CUSTOM  XUA_ENDPOINT_COUNT_OUT
-#define ENDPOINT_NUMBER_IN_CUSTOM   XUA_ENDPOINT_COUNT_IN
-
 /* Endpoint type tables for XUD */
 XUD_EpType epTypeTableOut[ENDPOINT_COUNT_OUT];
 XUD_EpType epTypeTableIn[ENDPOINT_COUNT_IN];
@@ -229,10 +208,6 @@ void InitEpTypeTables()
     epTypeTableOut[ENDPOINT_NUMBER_OUT_HID] = XUD_EPTYPE_INT;
 #endif
 
-    /* xSSDAC custom bulk OUT */
-    epTypeTableOut[ENDPOINT_NUMBER_OUT_CUSTOM] = XUD_EPTYPE_BUL;
-
-
     // IN
     epTypeTableIn[ENDPOINT_NUMBER_IN_CONTROL] = XUD_EPTYPE_CTL | XUD_STATUS_ENABLE;
 #if (NUM_USB_CHAN_IN > 0)
@@ -250,10 +225,10 @@ void InitEpTypeTables()
 #if XUA_OR_STATIC_HID_ENABLED
     epTypeTableIn[ENDPOINT_NUMBER_IN_HID] = XUD_EPTYPE_INT;
 #endif
-
-    /* xSSDAC custom bulk IN */
-    epTypeTableIn[ENDPOINT_NUMBER_IN_CUSTOM] = XUD_EPTYPE_BUL;
-
+    // Additional user init code if declared
+#ifdef __xua_user_endpoint_init_h_exists__
+    #include "xua_user_endpoint_init.h"
+#endif
 }
 #endif /* XUA_USB_EN */
 
@@ -314,7 +289,7 @@ void usb_audio_io(chanend ?c_aud_in,
 #if (XUA_NUM_PDM_MICS > 0)
     , chanend c_pdm_pcm
 #endif
-#if (XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN)
+#if ((XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN) && !XUA_USE_SW_PLL)
     , client interface pll_ref_if i_pll_ref
 #endif
 #if (XUA_SYNCMODE == XUA_SYNCMODE_SYNC)
@@ -374,41 +349,24 @@ void usb_audio_io(chanend ?c_aud_in,
 #else
 #define AUDIO_CHANNEL c_aud_in
 #endif
-
-#if defined(XSSDAC) && \
-    !defined(XSSDAC_SD_ONLY) && \
-    !defined(XSSDAC_USB_AUDIO_TEST)
-
-    xssdac_audio_io(AUDIO_CHANNEL);
-
-#else
-    XUA_AudioHub(AUDIO_CHANNEL,
-                 clk_audio_mclk,
-                 clk_audio_bclk,
-                 p_mclk_in,
-                 p_lrclk,
-                 p_bclk,
-                 p_i2s_dac,
-                 p_i2s_adc
-#if (XUA_SPDIF_TX_EN)
-                 , c_spdif_tx
+            XUA_AudioHub(AUDIO_CHANNEL, clk_audio_mclk, clk_audio_bclk, p_mclk_in, p_lrclk, p_bclk, p_i2s_dac, p_i2s_adc
+#if (XUA_SPDIF_TX_EN) //&& (XUA_SPDIF_TX_TILE_NUM != XUA_AUDIO_IO_TILE_NUM)
+                , c_spdif_tx
 #endif
 #if (XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN)
-                 , c_dig_rx
+                , c_dig_rx
 #endif
-#if (XUA_SYNCMODE == XUA_SYNCMODE_SYNC || XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN)
-                 , c_audio_rate_change
+#if (ADJUSTABLE_MCLK_REQUIRED)
+                , c_audio_rate_change
 #endif
 #if (XUA_XUD_TILE_NUM != 0) && (XUA_AUDIO_IO_TILE_NUM == 0) && (XUA_DFU_EN == 1)
-                 , dfuInterface
+                , dfuInterface
 #endif
 #if (XUA_NUM_PDM_MICS > 0)
-                 , c_pdm_pcm
+                , c_pdm_pcm
 #endif
-    );
-#endif
-
-}
+            );
+        }
 
 #if (XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN)
         {
@@ -418,7 +376,9 @@ void usb_audio_io(chanend ?c_aud_in,
             thread_speed();
             clockGen(   c_spdif_rx,
                         c_adat_rx,
+#if !XUA_USE_SW_PLL
                         i_pll_ref,
+#endif
                         c_dig_rx,
                         c_clk_ctl,
                         c_clk_int,
@@ -456,6 +416,13 @@ void usb_audio_io(chanend ?c_aud_in,
 #endif
 
     USER_MAIN_GLOBALS
+
+unsafe {
+#if XUA_NUM_PDM_MICS
+    unsigned mic_array_channel_map[XUA_NUM_PDM_MICS];
+#endif
+}
+
 
 /* Main for USB Audio Applications */
 int main()
@@ -498,7 +465,7 @@ int main()
 #define c_clk_ctl null
 #endif
 
-#if (XUA_DFU_EN == 1)
+#if ((XUA_DFU_EN == 1) && (XUA_USB_EN == 1))
     interface i_dfu dfuInterface;
 #else
     #define dfuInterface null
@@ -508,22 +475,26 @@ int main()
     chan c_pdm_pcm;
 #endif
 
-#if (((XUA_SYNCMODE == XUA_SYNCMODE_SYNC && !XUA_USE_SW_PLL) || XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN) )
+#if (ADJUSTABLE_MCLK_REQUIRED && !XUA_USE_SW_PLL)
     interface pll_ref_if i_pll_ref;
 #endif
 
-#if ((XUA_SYNCMODE == XUA_SYNCMODE_SYNC || XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN) && XUA_USE_SW_PLL)
+#if (ADJUSTABLE_MCLK_REQUIRED && XUA_USE_SW_PLL)
     chan c_sw_pll;
 #endif
 #if (XUA_SYNCMODE == XUA_SYNCMODE_SYNC)
     chan c_audio_rate_change; /* Notification of new mclk freq to ep_buffer */
 #endif
+#if XUA_USB_EN
     chan c_sof;
     chan c_xud_out[ENDPOINT_COUNT_OUT];              /* Endpoint channels for XUD */
     chan c_xud_in[ENDPOINT_COUNT_IN];
-
     /* Used to communicate controls/setting from XUA_Endpoint0() to the Audio/Buffering sub-system */
     chan c_aud_ctl;
+#else
+    #define c_aud_ctl null
+#endif
+
 
 #if (!MIXER)
 #define c_mix_ctl null
@@ -533,6 +504,7 @@ int main()
 #ifdef __xua_conf_declarations_h_exists__
     #include "xua_conf_declarations.h"
 #endif
+
 
     USER_MAIN_DECLARATIONS
 
@@ -549,7 +521,7 @@ int main()
         USER_MAIN_CORES
         USER_MAIN_TASKS
 
-#if (((XUA_SYNCMODE == XUA_SYNCMODE_SYNC  && !XUA_USE_SW_PLL) || XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN))
+#if (ADJUSTABLE_MCLK_REQUIRED && !XUA_USE_SW_PLL)
         on tile[XUA_PLL_REF_TILE_NUM]: PllRefPinTask(i_pll_ref, p_pll_ref);
 #endif
         on tile[XUA_XUD_TILE_NUM]:
@@ -558,9 +530,9 @@ int main()
 #if XUA_USB_EN
 #if ((XUA_XUD_TILE_NUM == 0) && (XUA_DFU_EN == 1))
             /* Check if USB is on the flash tile (tile 0) */
-            /* Expect to be distrbuted into XUA_Endpoint0() */
+            /* Expect to be distributed into XUA_Endpoint0() */
             [[distribute]]
-            DFUHandler(dfuInterface, null);
+            dfu_usb_server(dfuInterface);
 #endif
 
             /* Core USB task, buffering, USB etc */
@@ -580,35 +552,31 @@ int main()
 #if (NUM_USB_CHAN_OUT > 0) || (NUM_USB_CHAN_IN > 0) || XUA_HID_ENABLED || defined(MIDI)
             /* Core USB audio task, buffering, USB etc */
             {
+                XUA_USER_FUNCTION_CALL_PRE_BUFFER
+
                 unsigned x;
                 thread_speed();
 
                 /* Attach mclk count port to mclk clock-block (for feedback) */
                 //set_port_clock(p_for_mclk_count, clk_audio_mclk);
-#if (SECOND_MCLK_REQUIRED)
-
-    #if (FB_USE_REF_CLOCK == 0)
-        set_clock_src(clk_audio_mclk_usb, p_mclk_in_usb);
-        set_port_clock(p_for_mclk_count, clk_audio_mclk_usb);
-        start_clock(clk_audio_mclk_usb);
-    #endif
-
+#if(SECOND_MCLK_REQUIRED)
+                set_clock_src(clk_audio_mclk_usb, p_mclk_in_usb);
+                set_port_clock(p_for_mclk_count, clk_audio_mclk_usb);
+                start_clock(clk_audio_mclk_usb);
 #else
-    /* XUA_AUDIO_IO_TILE_NUM == XUA_XUD_TILE_NUM */
-    asm("ldw %0, dp[clk_audio_mclk]":"=r"(x));
-    asm("setclk res[%0], %1"::"r"(p_for_mclk_count), "r"(x));
+                /* XUA_AUDIO_IO_TILE_NUM == XUA_XUD_TILE_NUM */
+                /* Clock port from same clock-block as I2S */
+                /* TODO remove asm() */
+                asm("ldw %0, dp[clk_audio_mclk]":"=r"(x));
+                asm("setclk res[%0], %1"::"r"(p_for_mclk_count), "r"(x));
+                /* This clock block is started in audiohub in case we first need to connect other logic
+                   e.g. digital Tx to it before starting */
 #endif
                 /* Endpoint & audio buffering cores - buffers all EP's other than 0 */
                 XUA_Buffer(
 #if (NUM_USB_CHAN_OUT > 0)
                            c_xud_out[ENDPOINT_NUMBER_OUT_AUDIO],       /* Audio Out*/
 #endif
-
-#ifdef XSSDAC
-                           c_xud_out[ENDPOINT_NUMBER_OUT_CUSTOM],
-                           c_xud_in [ENDPOINT_NUMBER_IN_CUSTOM],
-#endif
-
 #if (NUM_USB_CHAN_IN > 0)
                            c_xud_in[ENDPOINT_NUMBER_IN_AUDIO],         /* Audio In */
 #endif
@@ -652,7 +620,7 @@ int main()
 #endif /* XUA_USB_EN */
         }
 
-#if ((XUA_SYNCMODE == XUA_SYNCMODE_SYNC || XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN) && XUA_USE_SW_PLL)
+#if (ADJUSTABLE_MCLK_REQUIRED && XUA_USE_SW_PLL)
         on tile[XUA_AUDIO_IO_TILE_NUM]: sw_pll_task(c_sw_pll);
 #endif
 
@@ -680,7 +648,7 @@ int main()
 #if (XUA_NUM_PDM_MICS > 0)
                 , c_pdm_pcm
 #endif
-#if (XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN)
+#if ((XUA_SPDIF_RX_EN || XUA_ADAT_RX_EN) && !XUA_USE_SW_PLL)
                 , i_pll_ref
 #endif
 #if (XUA_SYNCMODE == XUA_SYNCMODE_SYNC)
@@ -737,17 +705,20 @@ int main()
 #if (XUA_XUD_TILE_NUM != 0) && (XUA_AUDIO_IO_TILE_NUM != 0) && (XUA_DFU_EN == 1)
         /* Run flash code on its own - hope it gets combined */
         //#warning Running DFU flash code on its own
-        on stdcore[0]: DFUHandler(dfuInterface, null);
+        on stdcore[0]: dfu_usb_server(dfuInterface);
 #endif
 #endif
 
 #if (XUA_NUM_PDM_MICS > 0)
-        /* PDM Mics running on a separate to AudioHub */
         on stdcore[XUA_MIC_PDM_TILE_NUM]:
         {
-             mic_array_task(c_pdm_pcm);
+            for(int i=0; i<XUA_NUM_PDM_MICS; i++) {
+                mic_array_channel_map[i] = i;
+            }
+            mic_array_task(c_pdm_pcm, mic_array_channel_map);
         }
 #endif /*XUA_NUM_PDM_MICS > 0*/
+
     }
 
     return 0;
